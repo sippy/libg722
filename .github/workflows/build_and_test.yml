@@ -26,8 +26,26 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref_name, 'codex/') || github.ref_name == 'wip' }}
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+# Stable CPython versions for tests and wheel builds. Keep previews separate.
+env:
+  PYTHON_VERSIONS: '["3.11", "3.12", "3.13", "3.14", "3.15"]'
+
 jobs:
+  python_matrix:
+    name: Prepare Python matrix
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.versions.outputs.versions }}
+      cibw_build: ${{ steps.versions.outputs.cibw_build }}
+    steps:
+    # The env context is not available in strategy.matrix or reusable workflow inputs.
+    - id: versions
+      shell: bash
+      run: |
+        versions=$(jq -c . <<< "$PYTHON_VERSIONS")
+        cibw_build=$(jq -r 'map("cp" + (split(".") | join("")) + "-*") | join(" ")' <<< "$versions")
+        printf 'versions=%s\ncibw_build=%s\n' "$versions" "$cibw_build" >> "$GITHUB_OUTPUT"
+
   build_test:
     name: 'Build&Test: C'
     strategy:
@@ -109,33 +127,22 @@ jobs:
         zip - "${file}" | gh-actions-artifact-client.js upload "${name}" --retentionDays=7
 
   build_test_python:
-    name: 'Build&Test: Python'
+    name: 'Build&Test: Python (${{ matrix.python-version }}, ${{ matrix.target.compiler }}, ${{ matrix.target.os }})'
+    needs: python_matrix
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15-dev']
-        compiler: ['gcc', 'clang']
-        os: [macos, ubuntu]
-        include:
-        - python-version: '3.10'
-          compiler: microsoft
-          os: windows
-        - python-version: '3.11'
-          compiler: microsoft
-          os: windows
-        - python-version: '3.12'
-          compiler: microsoft
-          os: windows
-        - python-version: '3.13'
-          compiler: microsoft
-          os: windows
-        - python-version: '3.14'
-          compiler: microsoft
-          os: windows
+        python-version: ${{ fromJSON(needs.python_matrix.outputs.versions) }}
+        target:
+        - {os: macos, compiler: gcc}
+        - {os: macos, compiler: clang}
+        - {os: ubuntu, compiler: gcc}
+        - {os: ubuntu, compiler: clang}
+        - {os: windows, compiler: microsoft}
 
-    runs-on: ${{ matrix.os }}-latest
+    runs-on: ${{ matrix.target.os }}-latest
     env:
-      COMPILER: ${{ matrix.compiler }}
+      COMPILER: ${{ matrix.target.compiler }}
       PIP_NO_CACHE_DIR: 1
 
     # Steps represent a sequence of tasks that will be executed as part of the job
@@ -165,7 +172,7 @@ jobs:
       shell: bash
 
     - name: test core
-      if: matrix.os != 'windows'
+      if: matrix.target.os != 'windows'
       run: ./scripts/do-test.sh "python test.py"
       shell: bash
 
@@ -184,7 +191,7 @@ jobs:
       shell: bash
 
     - name: test with numpy addon
-      if: matrix.os != 'windows'
+      if: matrix.target.os != 'windows'
       run: ./scripts/do-test.sh "python test.py"
       shell: bash
 
@@ -192,16 +199,36 @@ jobs:
       run: python -m unittest discover tests '*.py'
       shell: bash
 
+  test_python_preview:
+    name: 'Smoke test: Python 3.16-dev (${{ matrix.os }})'
+    # Preview signal only; do not depend on this job for building or publishing wheels.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu, macos, windows]
+    runs-on: ${{ matrix.os }}-latest
+    steps:
+    - uses: actions/checkout@v6
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.16-dev'
+    # NumPy does not yet publish cp316 wheels; test the core independently.
+    - run: python -m pip install .
+    - run: python -m unittest discover -s tests -p test_decode.py
+
   build_lin_wheels:
     name: Build Python Wheels (linux)
     permissions:
       packages: write
     needs:
+    - python_matrix
     - build_test_python
     - cache_qemu_image
     - cache_buildkit_image
     uses: sippy/cimagic/.github/workflows/BuildPythonWheels.yml@v3
     with:
+      py_versions: ${{ needs.python_matrix.outputs.versions }}
       maximize_space: true
       qemu_image_cache_key: ${{ needs.cache_qemu_image.outputs.image-cache-key }}
       qemu_image_cache_path: ${{ needs.cache_qemu_image.outputs.image-cache-path }}
@@ -212,7 +239,7 @@ jobs:
 
   build_win_mac_wheels:
     name: Build Python Wheels (${{ matrix.artifact-suffix }})
-    needs: build_test_python
+    needs: [python_matrix, build_test_python]
     runs-on: ${{ matrix.os }}-latest
     strategy:
       fail-fast: false
@@ -224,6 +251,9 @@ jobs:
           artifact-suffix: windows
     permissions:
       contents: read
+    env:
+      CIBW_BUILD: ${{ needs.python_matrix.outputs.cibw_build }}
+      CIBW_SKIP: "*-musllinux_*"
 
     steps:
     - uses: actions/checkout@v6
@@ -240,8 +270,6 @@ jobs:
       run: python -m cibuildwheel . --output-dir dist
       env:
         LIBG722_BUILD_MODE: production
-        CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-* cp314-*"
-        CIBW_SKIP: "*-musllinux_*"
         CIBW_TEST_COMMAND: "python -c \"from G722 import G722; codec = G722(8000, 64000); assert len(codec.decode(codec.encode(bytes(320)))) > 0\""
 
     - name: Build numpy addon wheels
@@ -249,8 +277,8 @@ jobs:
       env:
         LIBG722_BUILD_MODE: production
         LIBG722_PACKAGE_VARIANT: numpy-addon
-        CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-* cp314-*"
-        CIBW_SKIP: "*-musllinux_*"
+        CIBW_BEFORE_TEST: "pip install --no-index --only-binary=:all: --find-links dist G722"
+        CIBW_TEST_COMMAND: "python -c \"from G722 import G722; from numpy import ndarray; codec = G722(8000, 64000, True); assert isinstance(codec.decode(codec.encode(bytes(320))), ndarray)\""
 
     - name: Upload wheel artifacts
       uses: actions/upload-artifact@v7

@@ -66,6 +66,10 @@ make -C libg722/build-ios-device
 
 ## Install Python Module With pip
 
+Starting with 1.2.9, the Python packages require Python 3.11 or newer. Wheels
+are built for CPython 3.11 through 3.15. On Python 3.10, use `G722==1.2.8`
+(or `G722[numpy]==1.2.8` for the optional NumPy backend).
+
 The core package has no required NumPy dependency:
 
 ```sh

@@ -156,7 +156,8 @@ def main():
 
     mod_name = "G722"
     mod_name_dbg = mod_name + "_debug"
-    version = '1.2.8'
+    version = '1.2.9'
+    python_requires = '>=3.11'
     repo_dir = realpath(dirname(__file__))
     package_variant = get_package_variant(repo_dir)
     src_dir = "."
@@ -210,7 +211,7 @@ def main():
                 "Programming Language :: Python",
             ],
         }
-        setup(**kwargs)
+        setup(python_requires=python_requires, **kwargs)
         return
 
     build_mode = resolve_build_mode(repo_dir, version)
@@ -263,6 +264,6 @@ def main():
         ]
     }
 
-    setup (**kwargs)
+    setup(python_requires=python_requires, **kwargs)
 
 if __name__ == '__main__': main()
