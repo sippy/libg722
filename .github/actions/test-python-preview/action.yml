@@ -1,0 +1,19 @@
+name: Smoke-test preview Python
+description: Install and test only the core package against a CPython preview.
+inputs:
+  python-version:
+    description: Preview version for setup-python
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    # NumPy does not yet publish cp316 wheels; test the core independently.
+    - name: Build and test the core
+      shell: bash
+      run: |
+        python -m pip install .
+        python -m unittest discover -s tests -p test_decode.py

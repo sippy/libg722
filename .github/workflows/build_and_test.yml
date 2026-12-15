@@ -1,6 +1,6 @@
 # This is a basic workflow to help you get started with Actions
 
-name: Build, Test & Publush
+name: Build, Test & Publish
 
 # Controls when the action will run.
 on:
@@ -26,8 +26,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref_name, 'codex/') || github.ref_name == 'wip' }}
 
-# Stable CPython versions for tests and wheel builds. Keep previews separate.
+# Stable CPython versions in ascending order; the last is used for tooling.
 env:
+  PYTHON_PREVIEW: '3.16-dev'
   PYTHON_VERSIONS: '["3.11", "3.12", "3.13", "3.14", "3.15"]'
 
 jobs:
@@ -37,6 +38,8 @@ jobs:
     outputs:
       versions: ${{ steps.versions.outputs.versions }}
       cibw_build: ${{ steps.versions.outputs.cibw_build }}
+      latest: ${{ steps.versions.outputs.latest }}
+      setup_versions: ${{ steps.versions.outputs.setup_versions }}
     steps:
     # The env context is not available in strategy.matrix or reusable workflow inputs.
     - id: versions
@@ -44,178 +47,102 @@ jobs:
       run: |
         versions=$(jq -c . <<< "$PYTHON_VERSIONS")
         cibw_build=$(jq -r 'map("cp" + (split(".") | join("")) + "-*") | join(" ")' <<< "$versions")
-        printf 'versions=%s\ncibw_build=%s\n' "$versions" "$cibw_build" >> "$GITHUB_OUTPUT"
+        latest=$(jq -r 'last' <<< "$versions")
+        setup_versions=$(jq -r '.[]' <<< "$versions")
+        {
+          printf 'versions=%s\ncibw_build=%s\nlatest=%s\n' "$versions" "$cibw_build" "$latest"
+          printf 'setup_versions<<EOF\n%s\nEOF\n' "$setup_versions"
+        } >> "$GITHUB_OUTPUT"
 
   build_test:
-    name: 'Build&Test: C'
+    name: 'Build&Test: C (${{ matrix.os }})'
     strategy:
       fail-fast: false
       matrix:
-        os: [macos, ubuntu, windows]
-
+        os: [ubuntu, windows]
     runs-on: ${{ matrix.os }}-latest
-
-    # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
-    # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-    - uses: actions/checkout@v6
-
-    - name: Install Dependencies (Ubuntu)
-      if: matrix.os == 'ubuntu'
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y bmake cmake
-
-    - name: Install Dependencies (macOS)
-      if: matrix.os == 'macos'
-      run: |
-        brew update
-        brew install bmake cmake
-
-    - name: Build with GNU Make
-      if: matrix.os != 'windows'
-      run: make clean all
-
-    - name: Test with GNU Make
-      if: matrix.os != 'windows'
-      run: make test
-
-    - name: Build with BSD Make
-      if: matrix.os != 'windows'
-      run: bmake clean all
-
-    - name: Test with BSD Make
-      if: matrix.os != 'windows'
-      run: bmake test
-
-    - name: Build with CMake
-      env:
-        CMAKE_ARGS: ${{ matrix.os == 'windows' && '-DENABLE_STATIC_LIB=OFF -DG722_REQUIRE_TEST_SHELL=ON' || '-DCMAKE_BUILD_TYPE=Release' }}
-      run: |
-        cmake -S . -B build ${CMAKE_ARGS}
-        cmake --build build --config Release --clean-first
-      shell: bash
-
-    - name: Test with CMake
-      run: ctest --test-dir build --build-config Release --output-on-failure
-      shell: bash
-
-    - name: Upload Windows DLL
-      if: matrix.os == 'windows'
-      uses: actions/upload-artifact@v7
-      with:
-        name: g722.dll
-        path: build/**/g722.dll
-        if-no-files-found: error
-        retention-days: 7
-
-    - name: Build iOS Framework (macos)
-      if: matrix.os == 'macos'
-      run: ONLY_BUILD=yes sh -x scripts/build/build_ios.sh
-
-    - name: Setup GitHub Actions artifact client
-      if: matrix.os == 'macos'
-      uses: lhotari/gh-actions-artifact-client@v2
-
-    - name: Upload Artifacts
-      if: matrix.os == 'macos'
-      run: |
-        set -euo pipefail
-        name="g722.xcframework"
-        file="${name}.zip"
-        echo "Uploading ${name}, file: ${file}"
-        zip - "${file}" | gh-actions-artifact-client.js upload "${name}" --retentionDays=7
+    - uses: actions/checkout@v7
+    - uses: ./.github/actions/build-native
 
   build_test_python:
     name: 'Build&Test: Python (${{ matrix.python-version }}, ${{ matrix.target.compiler }}, ${{ matrix.target.os }})'
     needs: python_matrix
     strategy:
       fail-fast: false
+      # Three OS/compiler targets × five Python versions. Linux and Windows
+      # run each version independently; macOS is serialized in build_macos.
       matrix:
-        python-version: ${{ fromJSON(needs.python_matrix.outputs.versions) }}
         target:
-        - {os: macos, compiler: gcc}
-        - {os: macos, compiler: clang}
         - {os: ubuntu, compiler: gcc}
         - {os: ubuntu, compiler: clang}
         - {os: windows, compiler: microsoft}
-
+        python-version: ${{ fromJSON(needs.python_matrix.outputs.versions) }}
     runs-on: ${{ matrix.target.os }}-latest
-    env:
-      COMPILER: ${{ matrix.target.compiler }}
-      PIP_NO_CACHE_DIR: 1
-
-    # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
-    # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-    - uses: actions/checkout@v6
-
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v6
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python-version }}
+    - name: Build and test source distributions
+      shell: bash
+      env:
+        COMPILER: ${{ matrix.target.compiler }}
+      run: bash scripts/build/test_python.sh python "$COMPILER"
 
-    - name: Install build dependencies
+  build_macos:
+    name: Build & Test (macOS)
+    # Use one scarce macOS runner for native, iOS, Python and wheel builds.
+    needs: python_matrix
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: ./.github/actions/build-native
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ needs.python_matrix.outputs.setup_versions }}
+    - name: Build and test source distributions for each Python
+      shell: bash
+      env:
+        PYTHON_SETUP_VERSIONS: ${{ needs.python_matrix.outputs.setup_versions }}
       run: |
-        python -m pip install --upgrade pip
-        pip install --upgrade setuptools wheel
-      shell: bash
-
-    - name: build core
-      run: |
-        rm -rf dist build
-        CC=${COMPILER} python setup.py sdist build
-      shell: bash
-
-    - name: install core
-      run: pip install --force-reinstall dist/[Gg]722-*.gz
-      shell: bash
-
-    - name: test core
-      if: matrix.target.os != 'windows'
-      run: ./scripts/do-test.sh "python test.py"
-      shell: bash
-
-    - name: unit tests (core smoke)
-      run: python -m unittest discover tests 'test_decode.py'
-      shell: bash
-
-    - name: build numpy addon
-      run: |
-        rm -rf build
-        LIBG722_PACKAGE_VARIANT=numpy-addon CC=${COMPILER} python setup.py sdist build
-      shell: bash
-
-    - name: install numpy addon
-      run: LIBG722_PACKAGE_VARIANT=numpy-addon pip install --force-reinstall --find-links dist dist/*numpy*.gz
-      shell: bash
-
-    - name: test with numpy addon
-      if: matrix.target.os != 'windows'
-      run: ./scripts/do-test.sh "python test.py"
-      shell: bash
-
-    - name: unit tests
-      run: python -m unittest discover tests '*.py'
-      shell: bash
+        failed=0
+        while IFS= read -r version; do
+          for compiler in gcc clang; do
+            echo "::group::Python $version ($compiler)"
+            if ! bash scripts/build/test_python.sh "python$version" "$compiler" </dev/null; then
+              echo "::error::Python $version ($compiler) failed"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+        done <<< "$PYTHON_SETUP_VERSIONS"
+        exit "$failed"
+    # setup-python adds the versions in order; bare python is the latest stable.
+    - uses: ./.github/actions/build-wheels
+      with:
+        cibw-build: ${{ needs.python_matrix.outputs.cibw_build }}
+        artifact-suffix: macos
+    - name: Smoke-test preview Python (macOS)
+      continue-on-error: true
+      uses: ./.github/actions/test-python-preview
+      with:
+        python-version: ${{ env.PYTHON_PREVIEW }}
 
   test_python_preview:
-    name: 'Smoke test: Python 3.16-dev (${{ matrix.os }})'
+    name: 'Smoke test: preview Python (${{ matrix.os }})'
     # Preview signal only; do not depend on this job for building or publishing wheels.
     continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu, macos, windows]
+        os: [ubuntu, windows]
     runs-on: ${{ matrix.os }}-latest
     steps:
-    - uses: actions/checkout@v6
-    - uses: actions/setup-python@v6
+    - uses: actions/checkout@v7
+    - uses: ./.github/actions/test-python-preview
       with:
-        python-version: '3.16-dev'
-    # NumPy does not yet publish cp316 wheels; test the core independently.
-    - run: python -m pip install .
-    - run: python -m unittest discover -s tests -p test_decode.py
+        python-version: ${{ env.PYTHON_PREVIEW }}
 
   build_lin_wheels:
     name: Build Python Wheels (linux)
@@ -237,59 +164,23 @@ jobs:
       buildkit_image_cache_path: ${{ needs.cache_buildkit_image.outputs.image-cache-path }}
       buildkit_image_cache_tar: ${{ needs.cache_buildkit_image.outputs.image-cache-tar }}
 
-  build_win_mac_wheels:
-    name: Build Python Wheels (${{ matrix.artifact-suffix }})
+  build_windows_wheels:
+    name: Build Python Wheels (windows)
     needs: [python_matrix, build_test_python]
-    runs-on: ${{ matrix.os }}-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        - os: macos
-          artifact-suffix: macos
-        - os: windows
-          artifact-suffix: windows
-    permissions:
-      contents: read
-    env:
-      CIBW_BUILD: ${{ needs.python_matrix.outputs.cibw_build }}
-      CIBW_SKIP: "*-musllinux_*"
-
+    runs-on: windows-latest
     steps:
-    - uses: actions/checkout@v6
-
-    - name: Set up Python
-      uses: actions/setup-python@v6
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
       with:
-        python-version: "3.x"
-
-    - name: Install cibuildwheel
-      run: python -m pip install --upgrade cibuildwheel
-
-    - name: Build core wheels
-      run: python -m cibuildwheel . --output-dir dist
-      env:
-        LIBG722_BUILD_MODE: production
-        CIBW_TEST_COMMAND: "python -c \"from G722 import G722; codec = G722(8000, 64000); assert len(codec.decode(codec.encode(bytes(320)))) > 0\""
-
-    - name: Build numpy addon wheels
-      run: python -m cibuildwheel . --output-dir dist
-      env:
-        LIBG722_BUILD_MODE: production
-        LIBG722_PACKAGE_VARIANT: numpy-addon
-        CIBW_BEFORE_TEST: "pip install --no-index --only-binary=:all: --find-links dist G722"
-        CIBW_TEST_COMMAND: "python -c \"from G722 import G722; from numpy import ndarray; codec = G722(8000, 64000, True); assert isinstance(codec.decode(codec.encode(bytes(320))), ndarray)\""
-
-    - name: Upload wheel artifacts
-      uses: actions/upload-artifact@v7
+        python-version: ${{ needs.python_matrix.outputs.latest }}
+    - uses: ./.github/actions/build-wheels
       with:
-        name: dist-${{ matrix.artifact-suffix }}
-        path: dist/*.whl
-        if-no-files-found: error
+        cibw-build: ${{ needs.python_matrix.outputs.cibw_build }}
+        artifact-suffix: windows
 
   publish_all_wheels:
     name: Publish Python Wheels
-    needs: [build_lin_wheels, build_win_mac_wheels, build_in_docker]
+    needs: [python_matrix, build_lin_wheels, build_windows_wheels, build_macos, build_in_docker]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -299,7 +190,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7
 
     - name: Download all wheel artifacts
       uses: actions/download-artifact@v8
@@ -309,9 +200,9 @@ jobs:
         merge-multiple: true
 
     - name: Set up Python
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v7
       with:
-        python-version: '3.13'
+        python-version: ${{ needs.python_matrix.outputs.latest }}
 
     - name: Install dependencies
       run: |
@@ -373,10 +264,10 @@ jobs:
       DOCKER_RW: ${{ ( github.repository == 'sippy/libg722' && github.event_name != 'pull_request' ) && 'true' || 'false' }}
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
 
     - name: Restore QEMU binfmt image cache
-      uses: actions/cache/restore@v5
+      uses: actions/cache/restore@v6
       with:
         path: ${{ needs.cache_qemu_image.outputs.image-cache-path }}
         key: ${{ needs.cache_qemu_image.outputs.image-cache-key }}
@@ -400,7 +291,7 @@ jobs:
         password: ${{ secrets.DOCKER_PASSWORD }}
 
     - name: Restore BuildKit image cache
-      uses: actions/cache/restore@v5
+      uses: actions/cache/restore@v6
       with:
         path: ${{ needs.cache_buildkit_image.outputs.image-cache-path }}
         key: ${{ needs.cache_buildkit_image.outputs.image-cache-key }}
@@ -430,7 +321,9 @@ jobs:
         echo "PLATFORMS=${PLATFORMS}" >> $GITHUB_ENV
         GIT_BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF#refs/heads/}}"
         GIT_BRANCH="${GIT_BRANCH#refs/tags/}"
-        echo "GIT_BRANCH=${GIT_BRANCH}" >> $GITHUB_ENV
+        # Docker registry references cannot contain slashes (e.g. codex/python315-wheels).
+        CACHE_BRANCH="$(printf '%s' "${GIT_BRANCH}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_.-]+/-/g; s/^[.-]+//; s/[.-]+$//')"
+        echo "CACHE_BRANCH=${CACHE_BRANCH}" >> $GITHUB_ENV
         OS_TAG="`echo ${BASE_IMAGE} | sed 's|:|_|g'`"
         echo "OS_TAG=${OS_TAG}" >> $GITHUB_ENV
 
@@ -450,7 +343,7 @@ jobs:
     - name: Build Docker image
       uses: docker/build-push-action@v7
       env:
-        CACHE_SPEC: "type=registry,ref=${{ env.DOCKER_REPO }}:${{ env.GIT_BRANCH }}-${{ env.OS_TAG}}-buildcache"
+        CACHE_SPEC: "type=registry,ref=${{ env.DOCKER_REPO }}:${{ env.CACHE_BRANCH }}-${{ env.OS_TAG}}-buildcache"
         DOCKER_BUILD_SUMMARY: false
         DOCKER_BUILD_RECORD_UPLOAD: false
       with:
@@ -463,7 +356,7 @@ jobs:
         labels: ${{ steps.meta.outputs.labels }}
         push: ${{ env.DOCKER_RW }}
         cache-from: ${{ env.CACHE_SPEC }}
-        cache-to: ${{ env.CACHE_SPEC }},mode=max
+        cache-to: ${{ env.DOCKER_RW == 'true' && format('{0},mode=max', env.CACHE_SPEC) || '' }}
 
   build_packages:
     name: Build Packages

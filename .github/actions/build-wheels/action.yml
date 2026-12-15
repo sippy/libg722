@@ -1,0 +1,44 @@
+name: Build Python wheels
+description: Build, test and upload the core and NumPy wheels with cibuildwheel.
+inputs:
+  cibw-build:
+    description: cibuildwheel selectors for the supported Python versions
+    required: true
+  artifact-suffix:
+    description: Platform suffix for the wheel artifact name
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install cibuildwheel
+      shell: bash
+      run: python -m pip install --upgrade cibuildwheel
+
+    - name: Build core wheels
+      shell: bash
+      run: python -m cibuildwheel . --output-dir dist
+      env:
+        LIBG722_BUILD_MODE: production
+        CIBW_BUILD: ${{ inputs.cibw-build }}
+        CIBW_TEST_COMMAND: >-
+          python -c "from G722 import G722; codec = G722(8000, 64000);
+          assert len(codec.decode(codec.encode(bytes(320)))) > 0"
+
+    - name: Build NumPy add-on wheels
+      shell: bash
+      run: python -m cibuildwheel . --output-dir dist
+      env:
+        LIBG722_BUILD_MODE: production
+        LIBG722_PACKAGE_VARIANT: numpy-addon
+        CIBW_BUILD: ${{ inputs.cibw-build }}
+        CIBW_BEFORE_TEST: 'pip install --no-index --only-binary=:all: --find-links dist G722'
+        CIBW_TEST_COMMAND: >-
+          python -c "from G722 import G722; from numpy import ndarray;
+          codec = G722(8000, 64000, True); assert isinstance(codec.decode(codec.encode(bytes(320))), ndarray)"
+
+    - name: Upload wheel artifacts
+      uses: actions/upload-artifact@v7
+      with:
+        name: dist-${{ inputs.artifact-suffix }}
+        path: dist/*.whl
+        if-no-files-found: error
